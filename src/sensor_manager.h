@@ -45,9 +45,7 @@
 /* Include of Arduino Core */
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <RTClib.h>
 #include <SPI.h>
-#include <SdFat.h>
 #include <Wire.h>
 #include <bme68xLibrary.h>
 #include "commMux.h"

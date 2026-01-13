@@ -155,69 +155,13 @@ demoRetCode sensorManager::initializeAllSensors()
 
 /*!
  * @brief This function configures the sensor manager using the provided config file
+ * @note SD card file reading has been removed. Use initializeAllSensors() instead.
  */
 demoRetCode sensorManager::begin(const String& configName)
 {
-	int8_t bme68xRslt = BME68X_OK;
-
-	commMuxBegin(Wire, SPI);
-	/* Communication interface set for all the 8 sensors in the development kit */
-	for (uint8_t i = 0; i < NUM_BME68X_UNITS; i++) {
-		commSetup[i] = commMuxSetConfig(Wire, SPI, i    , commSetup[i]);
-	}
-
-	/* open config file */
-	File configFile;
-	if (configFile.open(configName.c_str(), O_READ)) {
-		/* read in configuration and parse to JSON object */
-		DeserializationError error = deserializeJson(_configDoc, configFile);
-		/* close config file */
-		configFile.close();
-		if (error) {
-			Serial.println(error.c_str());
-			return EDK_SENSOR_MANAGER_JSON_DESERIAL_ERROR;
-		}
-	} else {
-		return EDK_SENSOR_MANAGER_CONFIG_FILE_ERROR;
-	}
-
-	memset(_sensors, 0, sizeof(_sensors));
-
-	JsonArray devicefigurations = _configDoc["configBody"]["sensorConfigurations"].as<JsonArray>();
-	for (JsonVariant devicefig: devicefigurations) {
-		/* save config information to sensor profile */
-		uint8_t sensorNumber = devicefig["sensorIndex"].as<uint8_t>();
-
-		bme68xSensor* sensor = getSensor(sensorNumber);
-		if (sensor == nullptr) {
-			return EDK_SENSOR_MANAGER_SENSOR_INDEX_ERROR;
-		}
-
-		String heaterProfileStr = devicefig["heaterProfile"].as<String>();
-		String dutyCycleStr     = devicefig["dutyCycleProfile"].as<String>();
-
-		sensor->isConfigured = false;
-		sensor->wakeUpTime   = 0;
-		sensor->mode         = BME68X_SLEEP_MODE;
-		sensor->cyclePos     = 0;
-		sensor->nextGasIndex = 0;
-		sensor->i2cMask      = ((0x01 << sensorNumber) ^ 0xFF);
-
-		/* initialize the sensor */
-		bme68xRslt = initializeSensor(sensorNumber, sensor->id);
-		if (bme68xRslt != BME68X_OK) {
-			return EDK_BME68X_DRIVER_ERROR;
-		}
-
-		/* set the heater profile */
-		bme68xRslt = setHeaterProfile(heaterProfileStr, dutyCycleStr, sensor->heaterProfile, sensorNumber);
-		if (bme68xRslt != BME68X_OK) {
-			return EDK_BME68X_DRIVER_ERROR;
-		}
-
-		sensor->isConfigured = true;
-	}
-	return EDK_OK;
+	// SD card file reading removed - use initializeAllSensors() for basic init
+	// Configuration now handled by host (Raspberry Pi)
+	return initializeAllSensors();
 }
 
 /*!

@@ -42,10 +42,10 @@
 #ifndef DEMO_APPLICATION_H
 #define DEMO_APPLICATION_H
 
-#include "SdFat.h"
-#include "bsec2.h"
+#include <Arduino.h>
+#include <bme68xLibrary.h>
 
-#define FIRMWARE_VERSION "1.5.5"
+#define FIRMWARE_VERSION "2.0.0"
 
 //typedef SdFile File;
 

@@ -6,37 +6,62 @@
  * 通信协议:
  *   上位机 -> ESP32: JSON 命令 (sync, init, start, stop, status, reset)
  *   ESP32 -> 上位机: JSON 响应/数据流
+ * 
+ * 重构说明:
+ *   - 使用 ISensorArray 抽象接口支持多种传感器类型
+ *   - 通过 config.h 编译时选择传感器类型
  */
 
 #include <Arduino.h>
-#include "sensor_manager.h"
+#include "config.h"
+#include "core/sensor_array.h"
 #include "cmd_handler.h"
 #include "data_reporter.h"
 #include "led_controller.h"
-#include "commMux.h"
 #include "utils.h"
 
-#define FIRMWARE_VERSION "2.0.0"
+// 根据配置选择传感器实现
+#if SENSOR_TYPE == SENSOR_TYPE_BME688
+    #include "sensors/bme688_array.h"
+    BME688Array sensorArray;
+#elif SENSOR_TYPE == SENSOR_TYPE_ANALOG
+    #include "sensors/analog_array.h"
+    AnalogSensorArray sensorArray(
+        (AdcType)(ADC_TYPE - 1),  // 转换配置值到枚举
+        ADC_CS_PIN,
+        NUM_SENSORS
+    );
+#endif
+
+// 全局传感器接口指针
+ISensorArray* sensors = &sensorArray;
 
 // 全局对象
-sensorManager sensorMgr;
 CmdHandler cmdHandler;
 DataReporter reporter;
 ledController ledCtlr;
 
 // 运行状态
 bool isRunning = false;
-demoRetCode lastRetCode = EDK_OK;
+SensorError lastError = SensorError::OK;
 std::vector<uint8_t> activeSensors;
 
-// 硬编码的默认传感器配置
-void configureDefaultHeaterProfile(uint8_t sensorIdx);
+// 兼容旧的 demoRetCode (用于 LED 和 cmd_handler)
+demoRetCode toRetCode(SensorError err) {
+    return (err == SensorError::OK) ? EDK_OK : EDK_BME68X_DRIVER_ERROR;
+}
 
 void setup() {
-    Serial.begin(115200);
+    // 初始化主串口 (USB)
+    Serial.begin(SERIAL_BAUDRATE);
     while (!Serial) { 
         delay(10); 
     }
+    
+    #if DUAL_SERIAL_MODE
+    // 初始化备用串口 (GPIO 16/17)
+    Serial2.begin(SERIAL_BAUDRATE, SERIAL_8N1, SERIAL2_RX_PIN, SERIAL2_TX_PIN);
+    #endif
     
     // 初始化工具模块
     utils::begin();
@@ -44,24 +69,64 @@ void setup() {
     // 初始化 LED
     ledCtlr.begin();
     
-    // 初始化命令处理器
+    // 初始化命令处理器 (双串口模式)
+    #if DUAL_SERIAL_MODE
+    cmdHandler.begin(Serial, &Serial2);
+    #else
     cmdHandler.begin(Serial);
+    #endif
+    cmdHandler.setSensorArray(sensors);
     
     // 设置命令回调
     cmdHandler.setInitCallback([](const String& configFile) -> demoRetCode {
-        // 初始化所有传感器 (使用硬编码配置)
-        lastRetCode = sensorMgr.initializeAllSensors();
-        if (lastRetCode >= EDK_OK) {
-            // 配置默认加热器配置
-            for (uint8_t i = 0; i < 8; i++) {
-                configureDefaultHeaterProfile(i);
+        // 初始化传感器阵列
+        lastError = sensors->init();
+        return toRetCode(lastError);
+    });
+
+    cmdHandler.setConfigCallback([](const JsonDocument& doc) -> demoRetCode {
+        JsonArrayConst sensorsArr = doc["params"]["sensors"];
+        JsonArrayConst temps = doc["params"]["temps"];
+        JsonArrayConst durs = doc["params"]["durs"];
+
+        // 仅 BME688 支持加热器配置
+        #if SENSOR_TYPE == SENSOR_TYPE_BME688
+        if (temps.size() != 10 || durs.size() != 10) {
+            return EDK_SENSOR_MANAGER_JSON_FORMAT_ERROR;
+        }
+
+        SensorConfig config;
+        for (int i = 0; i < 10; i++) {
+            config.heater_temps[i] = temps[i].as<uint16_t>();
+            config.heater_durations[i] = durs[i].as<uint16_t>();
+        }
+        config.heater_length = 10;
+
+        std::vector<uint8_t> targetSensors;
+        if (sensorsArr.isNull()) {
+            for (uint8_t i = 0; i < sensors->getSensorCount(); i++) {
+                targetSensors.push_back(i);
+            }
+        } else {
+            for (JsonVariantConst v : sensorsArr) {
+                targetSensors.push_back(v.as<uint8_t>());
             }
         }
-        return lastRetCode;
+
+        for (uint8_t idx : targetSensors) {
+            config.sensor_idx = idx;
+            SensorError err = sensors->configure(config);
+            if (err != SensorError::OK) {
+                return EDK_SENSOR_MANAGER_CONFIG_FILE_ERROR;
+            }
+        }
+        #endif
+        
+        return EDK_OK;
     });
     
-    cmdHandler.setStartCallback([](const std::vector<uint8_t>& sensors) {
-        activeSensors = sensors;
+    cmdHandler.setStartCallback([](const std::vector<uint8_t>& sensorList) {
+        activeSensors = sensorList;
         isRunning = true;
     });
     
@@ -70,25 +135,32 @@ void setup() {
         activeSensors.clear();
     });
     
-    // 初始化数据上报器
+    // 初始化数据上报器 (双串口模式)
+    #if DUAL_SERIAL_MODE
+    reporter.begin(Serial, &Serial2);
+    #else
     reporter.begin(Serial);
+    #endif
     
-    // 发送就绪信号
-    reporter.sendReady(FIRMWARE_VERSION, 8);
+    // 发送就绪信号 (会发送到所有串口)
+    reporter.sendReady(FIRMWARE_VERSION, sensors->getSensorCount());
 }
 
 void loop() {
     // 更新 LED 状态
-    ledCtlr.update(lastRetCode);
+    ledCtlr.update(toRetCode(lastError));
     
     // 处理上位机命令
-    cmdHandler.process();
+    if (cmdHandler.process()) {
+        // 命令被处理，同步活跃串口到 reporter
+        reporter.setActiveSerial(cmdHandler.getActiveSerial());
+    }
     
     // 采集并上报数据
-    if (isRunning && lastRetCode >= EDK_OK) {
-        uint8_t sensorIdx;
+    if (isRunning && lastError == SensorError::OK) {
+        uint8_t sensorIdx = sensors->getNextReadySensor();
         
-        while (sensorManager::scheduleSensor(sensorIdx)) {
+        if (sensorIdx != 0xFF) {
             // 检查传感器是否在活跃列表中
             bool isActive = activeSensors.empty(); // 如果为空则全部活跃
             for (uint8_t idx : activeSensors) {
@@ -98,68 +170,12 @@ void loop() {
                 }
             }
             
-            if (!isActive) continue;
-            
-            bme68x_data* sensorData[3];
-            bme68xSensor* sensor = sensorManager::getSensor(sensorIdx);
-            
-            if (sensor == nullptr) continue;
-            
-            lastRetCode = sensorMgr.collectData(sensorIdx, sensorData);
-            
-            if (lastRetCode >= EDK_OK) {
-                for (const auto data : sensorData) {
-                    if (data != nullptr) {
-                        reporter.report(sensorIdx, sensor->id, data);
-                    }
+            if (isActive) {
+                SensorReading reading;
+                if (sensors->readSensor(sensorIdx, reading)) {
+                    reporter.report(reading);
                 }
             }
         }
     }
-}
-
-/**
- * @brief 配置默认加热器配置 (硬编码)
- * 
- * 配置来自: 2024_06_26_20_11_BoardConfiguration.bmeconfig
- * - 10步温度扫描: [320,100,100,100,200,200,200,320,320,320]°C
- * - 时长因子: [5,2,10,30,5,5,5,5,5,5] × 140ms
- * - 占空比: 5次扫描 + 10周期休眠
- */
-void configureDefaultHeaterProfile(uint8_t sensorIdx) {
-    bme68xSensor* sensor = sensorManager::getSensor(sensorIdx);
-    if (sensor == nullptr || !sensor->isConfigured) return;
-    
-    // 默认加热器配置
-    sensor->heaterProfile.length = 10;
-    sensor->heaterProfile.temperature[0] = 320;
-    sensor->heaterProfile.temperature[1] = 100;
-    sensor->heaterProfile.temperature[2] = 100;
-    sensor->heaterProfile.temperature[3] = 100;
-    sensor->heaterProfile.temperature[4] = 200;
-    sensor->heaterProfile.temperature[5] = 200;
-    sensor->heaterProfile.temperature[6] = 200;
-    sensor->heaterProfile.temperature[7] = 320;
-    sensor->heaterProfile.temperature[8] = 320;
-    sensor->heaterProfile.temperature[9] = 320;
-    
-    sensor->heaterProfile.duration[0] = 5;
-    sensor->heaterProfile.duration[1] = 2;
-    sensor->heaterProfile.duration[2] = 10;
-    sensor->heaterProfile.duration[3] = 30;
-    sensor->heaterProfile.duration[4] = 5;
-    sensor->heaterProfile.duration[5] = 5;
-    sensor->heaterProfile.duration[6] = 5;
-    sensor->heaterProfile.duration[7] = 5;
-    sensor->heaterProfile.duration[8] = 5;
-    sensor->heaterProfile.duration[9] = 5;
-    
-    sensor->heaterProfile.nbRepetitions = 5;
-    
-    // 计算休眠时长
-    uint64_t scanDuration = 0;
-    for (int i = 0; i < 10; i++) {
-        scanDuration += sensor->heaterProfile.duration[i] * 140; // timeBase = 140ms
-    }
-    sensor->heaterProfile.sleepDuration = 10 * scanDuration; // 10个休眠周期
 }

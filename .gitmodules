@@ -1,3 +1,0 @@
-[submodule "lib/libdeflate"]
-	path = lib/libdeflate
-	url = https://github.com/gsq7474741/libdeflate-me.git

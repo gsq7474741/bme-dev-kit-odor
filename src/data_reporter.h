@@ -8,31 +8,38 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <bme68xLibrary.h>
+#include "core/sensor_types.h"
 
 class DataReporter {
 public:
     DataReporter();
     
-    void begin(Stream& serial);
+    void begin(Stream& primary, Stream* secondary = nullptr);
     
     /**
-     * @brief 上报单个传感器数据点
-     * @param sensorIdx 传感器索引 (0-7)
-     * @param sensorId 传感器唯一ID
-     * @param data BME68x 数据指针
+     * @brief 设置活跃的输出串口
      */
-    void report(uint8_t sensorIdx, uint32_t sensorId, const bme68x_data* data);
+    void setActiveSerial(Stream* serial) { 
+        if (serial) _activeSerial = serial; 
+    }
     
     /**
-     * @brief 发送就绪消息
+     * @brief 上报传感器数据 (使用统一的 SensorReading)
+     * @param reading 传感器读数
+     */
+    void report(const SensorReading& reading);
+    
+    /**
+     * @brief 发送就绪消息到所有串口
      * @param version 固件版本
      * @param sensorCount 传感器数量
      */
     void sendReady(const char* version, uint8_t sensorCount);
     
 private:
-    Stream* _serial;
+    Stream* _serial;        // 主串口
+    Stream* _serial2;       // 备用串口
+    Stream* _activeSerial;  // 当前活跃串口
 };
 
 #endif

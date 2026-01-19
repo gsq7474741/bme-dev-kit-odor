@@ -4,41 +4,64 @@
  */
 
 #include "cmd_handler.h"
-#include "sensor_manager.h"
 
 CmdHandler::CmdHandler() 
-    : _serial(nullptr), _isRunning(false) {}
+    : _serial(nullptr), _serial2(nullptr), _activeSerial(nullptr), 
+      _sensors(nullptr), _isRunning(false) {}
 
-void CmdHandler::begin(Stream& serial) {
-    _serial = &serial;
+void CmdHandler::begin(Stream& primary, Stream* secondary) {
+    _serial = &primary;
+    _serial2 = secondary;
+    _activeSerial = _serial;  // 默认使用主串口
     _buffer.reserve(512);
+    _buffer2.reserve(512);
 }
 
-bool CmdHandler::process() {
-    if (!_serial) return false;
+bool CmdHandler::processSerial(Stream* serial, String& buffer) {
+    if (!serial) return false;
     
-    while (_serial->available()) {
-        char c = _serial->read();
+    while (serial->available()) {
+        char c = serial->read();
         if (c == '\n') {
-            if (_buffer.length() > 0) {
+            if (buffer.length() > 0) {
                 StaticJsonDocument<1024> doc;
-                DeserializationError err = deserializeJson(doc, _buffer);
-                _buffer = "";
+                DeserializationError err = deserializeJson(doc, buffer);
+                buffer = "";
                 
                 if (!err) {
+                    // 切换到收到命令的串口
+                    _activeSerial = serial;
                     handleCommand(doc);
                     return true;
                 } else {
+                    Stream* oldActive = _activeSerial;
+                    _activeSerial = serial;
                     sendError(0, -1, "JSON_PARSE_ERROR");
+                    _activeSerial = oldActive;
                 }
             }
         } else if (c != '\r') {
-            _buffer += c;
-            if (_buffer.length() > 1024) {
-                _buffer = "";
+            buffer += c;
+            if (buffer.length() > 1024) {
+                buffer = "";
+                Stream* oldActive = _activeSerial;
+                _activeSerial = serial;
                 sendError(0, -2, "BUFFER_OVERFLOW");
+                _activeSerial = oldActive;
             }
         }
+    }
+    return false;
+}
+
+bool CmdHandler::process() {
+    // 先检查主串口
+    if (processSerial(_serial, _buffer)) {
+        return true;
+    }
+    // 再检查备用串口
+    if (processSerial(_serial2, _buffer2)) {
+        return true;
     }
     return false;
 }
@@ -56,6 +79,8 @@ void CmdHandler::handleCommand(const JsonDocument& doc) {
         cmdSync(id);
     } else if (strcmp(cmd, "init") == 0) {
         cmdInit(id, doc);
+    } else if (strcmp(cmd, "config") == 0) {
+        cmdConfig(id, doc);
     } else if (strcmp(cmd, "start") == 0) {
         cmdStart(id, doc);
     } else if (strcmp(cmd, "stop") == 0) {
@@ -85,6 +110,19 @@ void CmdHandler::cmdInit(int id, const JsonDocument& doc) {
         }
     } else {
         sendError(id, -5, "NO_INIT_HANDLER");
+    }
+}
+
+void CmdHandler::cmdConfig(int id, const JsonDocument& doc) {
+    if (_onConfig) {
+        demoRetCode ret = _onConfig(doc);
+        if (ret >= EDK_OK) {
+            sendAck(id, true);
+        } else {
+            sendError(id, ret, "CONFIG_FAILED");
+        }
+    } else {
+        sendError(id, -7, "NO_CONFIG_HANDLER");
     }
 }
 
@@ -133,18 +171,18 @@ void CmdHandler::cmdStatus(int id) {
     doc["running"] = _isRunning;
     
     JsonArray arr = doc.createNestedArray("sensors");
-    for (uint8_t i = 0; i < 8; i++) {
-        bme68xSensor* sensor = sensorManager::getSensor(i);
-        if (sensor) {
+    if (_sensors) {
+        uint8_t count = _sensors->getSensorCount();
+        for (uint8_t i = 0; i < count; i++) {
             JsonObject obj = arr.createNestedObject();
             obj["idx"] = i;
-            obj["id"] = sensor->id;
-            obj["ok"] = sensor->isConfigured;
+            obj["id"] = _sensors->getSensorId(i);
+            obj["ok"] = _sensors->isConfigured(i);
         }
     }
     
-    serializeJson(doc, *_serial);
-    _serial->println();
+    serializeJson(doc, *_activeSerial);
+    _activeSerial->println();
 }
 
 void CmdHandler::cmdReset(int id) {
@@ -158,8 +196,8 @@ void CmdHandler::sendAck(int id, bool ok) {
     doc["type"] = "ack";
     doc["id"] = id;
     doc["ok"] = ok;
-    serializeJson(doc, *_serial);
-    _serial->println();
+    serializeJson(doc, *_activeSerial);
+    _activeSerial->println();
 }
 
 void CmdHandler::sendError(int id, int code, const char* msg) {
@@ -168,6 +206,6 @@ void CmdHandler::sendError(int id, int code, const char* msg) {
     doc["id"] = id;
     doc["code"] = code;
     doc["msg"] = msg;
-    serializeJson(doc, *_serial);
-    _serial->println();
+    serializeJson(doc, *_activeSerial);
+    _activeSerial->println();
 }

@@ -11,20 +11,24 @@
 #include <functional>
 #include <vector>
 #include "demo_app.h"
+#include "core/sensor_array.h"
 
 class CmdHandler {
 public:
     using StartCallback = std::function<void(const std::vector<uint8_t>&)>;
     using StopCallback = std::function<void()>;
     using InitCallback = std::function<demoRetCode(const String&)>;
+    using ConfigCallback = std::function<demoRetCode(const JsonDocument&)>;
 
     CmdHandler();
     
-    void begin(Stream& serial);
+    void begin(Stream& primary, Stream* secondary = nullptr);
     
     void setStartCallback(StartCallback cb) { _onStart = cb; }
     void setStopCallback(StopCallback cb) { _onStop = cb; }
     void setInitCallback(InitCallback cb) { _onInit = cb; }
+    void setConfigCallback(ConfigCallback cb) { _onConfig = cb; }
+    void setSensorArray(ISensorArray* sensors) { _sensors = sensors; }
     
     /**
      * @brief 处理串口输入，应在 loop() 中调用
@@ -48,19 +52,32 @@ public:
      */
     void sendError(int id, int code, const char* msg);
     
+    /**
+     * @brief 获取当前活跃的输出串口
+     */
+    Stream* getActiveSerial() { return _activeSerial ? _activeSerial : _serial; }
+    
 private:
-    Stream* _serial;
+    Stream* _serial;           // 主串口 (USB)
+    Stream* _serial2;          // 备用串口 (GPIO 16/17)
+    Stream* _activeSerial;     // 当前活跃的串口 (收到命令的那个)
     String _buffer;
+    String _buffer2;           // 第二个串口的缓冲区
     
     StartCallback _onStart;
     StopCallback _onStop;
     InitCallback _onInit;
+    ConfigCallback _onConfig;
+    ISensorArray* _sensors;
     
     bool _isRunning;
+    
+    bool processSerial(Stream* serial, String& buffer);
     
     void handleCommand(const JsonDocument& doc);
     void cmdSync(int id);
     void cmdInit(int id, const JsonDocument& doc);
+    void cmdConfig(int id, const JsonDocument& doc);
     void cmdStart(int id, const JsonDocument& doc);
     void cmdStop(int id);
     void cmdStatus(int id);
@@ -74,8 +91,8 @@ void CmdHandler::sendAckWith(int id, bool ok, const char* key, T value) {
     doc["id"] = id;
     doc["ok"] = ok;
     doc[key] = value;
-    serializeJson(doc, *_serial);
-    _serial->println();
+    serializeJson(doc, *_activeSerial);
+    _activeSerial->println();
 }
 
 #endif
